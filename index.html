@@ -61,6 +61,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
   <section>
     <h2>1. Luci</h2>
     <p class="muted">Prima chiudi l'app Happy Lighting e il programma sul PC: ogni luce accetta una sola connessione.</p>
+    <button id="tutte" type="button" hidden>Ricollega tutte</button>
     <ul id="lista"></ul>
     <div class="riga"><button id="aggiungi" type="button">Aggiungi luce</button>
       <button id="tutti" class="sec" type="button">Cerca tra tutti</button></div>
@@ -91,7 +92,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
 
 <script>
 {
-const VERSIONE = 3;
+const VERSIONE = 4;
 // UUID completi come testo: Bluefy puo' non accettare la forma numerica 0xffd5
 const uuid = x => '0000' + x + '-0000-1000-8000-00805f9b34fb';
 const SVC_W = uuid('ffd5'), CHR_W = uuid('ffd9'), SVC_N = uuid('ffd0'), CHR_N = uuid('ffd4');
@@ -100,7 +101,8 @@ const CMD_ROSSO = [0x56, 0xFF, 0x00, 0x00, 0x00, 0xF0, 0xAA];
 const CMD_STATO = [0xEF, 0x01, 0x77];
 
 const $ = id => document.getElementById(id);
-const luci = [];               // {id, nome, device|null, chr, stato:'ok'|'attesa'|'no', coda, risposta}
+const luci = [];               // {id, nome, device|null, chr, stato:'ok'|'attesa'|'no', coda, risposta,
+                               //  scelta: presa dall'elenco in questa apertura, giro: numero del tentativo in corso}
 let accese = false;
 let battitiNecessari = 1;
 let serie = [];
@@ -110,9 +112,10 @@ const registro = msg => {
   r.textContent = new Date().toLocaleTimeString('it-IT') + '  ' + msg + '\n' + r.textContent.slice(0, 2000);
 };
 
+const testoErrore = e => e && e.message || 'codice ' + e;
 const avviso = msg => { $('avviso').hidden = !msg; $('avviso').textContent = msg || ''; if (msg) registro(msg); };
 addEventListener('error', e => avviso('Errore nella pagina: ' + e.message));
-addEventListener('unhandledrejection', e => avviso('Errore: ' + (e.reason && e.reason.message || e.reason)));
+addEventListener('unhandledrejection', e => avviso('Errore: ' + testoErrore(e.reason)));
 
 // ---- impostazioni ricordate su questo telefono
 const salva = () => { try { localStorage.setItem('battito-luci', JSON.stringify({ sens: $('sens').value, n: battitiNecessari })); } catch (e) {} };
@@ -192,27 +195,52 @@ const usa = (luce, device) => {
 // prova a collegare la luce; restituisce null se riesce, altrimenti l'errore
 const collega = async (luce, tentativi) => {
   if (luce.stato === 'attesa') return null;
+  const giro = luce.giro = (luce.giro || 0) + 1;
+  const superato = () => luce.giro !== giro || !luci.includes(luce);
   luce.stato = 'attesa';
   disegnaLista();
   let errore = null;
-  for (let i = 0; i < tentativi && luci.includes(luce); i++) {
+  for (let i = 0; i < tentativi; i++) {
     if (i) await new Promise(r => setTimeout(r, 1500));
+    if (superato()) return new Error('interrotto');
     try {
       await entro(apri(luce), 12000, 'la luce non risponde');
+      if (superato()) return new Error('interrotto');
       luce.stato = 'ok';
       registro(luce.nome + ' collegata');
       disegnaLista();
       return null;
     } catch (e) {
-      errore = e;
-      registro(luce.nome + ' non risponde (' + (i + 1) + '/' + tentativi + ')');
+      if (superato()) return new Error('interrotto');
+      errore = e || new Error('sconosciuto');
+      registro(luce.nome + ': ' + testoErrore(e) + ' (' + (i + 1) + '/' + tentativi + ')');
       try { luce.device.gatt.disconnect(); } catch (_) {}
     }
   }
   luce.stato = 'no';
+  luce.elenco = true; // il prossimo tocco su Ricollega apre l'elenco
   disegnaLista();
   return errore;
 };
+
+// in Bluefy un tentativo automatico in corso fa fallire l'elenco: prima di aprirlo li fermo
+const fermaAutomatici = () => {
+  for (const l of luci) if (l.stato === 'attesa') {
+    l.giro++;
+    l.stato = 'no';
+    try { l.device.gatt.disconnect(); } catch (e) {}
+  }
+  disegnaLista();
+};
+
+// aspetta che la luce si faccia sentire; alcuni browser si collegano solo dopo
+const senti = (device, ms) => new Promise(res => {
+  if (!device.watchAdvertisements) { res(false); return; }
+  const fine = v => { clearTimeout(t); res(v); };
+  const t = setTimeout(() => fine(false), ms);
+  device.addEventListener('advertisementreceived', () => fine(true), { once: true });
+  try { Promise.resolve(device.watchAdvertisements()).catch(() => fine(false)); } catch (e) { fine(false); }
+});
 
 // lo stato iniziale lo decide la prima luce che risponde
 let statoLetto = false;
@@ -261,6 +289,7 @@ const disegnaLista = () => {
     li.append(nome, destra);
     $('lista').append(li);
   }
+  $('tutte').hidden = luci.filter(l => l.stato === 'no').length < 2;
   $('aggiungi').textContent = luci.length ? 'Aggiungi un\'altra luce' : 'Aggiungi luce';
 };
 
@@ -271,6 +300,7 @@ const scegli = async (prefisso, tutti) => {
     avviso('Questo browser non ha il Bluetooth. Apri il link dentro l\'app Bluefy, non in Safari o Chrome.');
     return;
   }
+  fermaAutomatici();
   avviso('Cerco le luci...');
   const lento = setTimeout(() => avviso('L\'elenco non si apre? Controlla in Impostazioni > App > Bluefy che Bluetooth sia attivo, poi tocca "Cerca tra tutti".'), 8000);
   let device;
@@ -279,30 +309,39 @@ const scegli = async (prefisso, tutti) => {
       ? { acceptAllDevices: true, optionalServices: [SVC_W, SVC_N] }
       : { filters: [{ namePrefix: prefisso }], optionalServices: [SVC_W, SVC_N] });
   } catch (e) {
-    avviso('Nessuna luce scelta (' + (e && e.message || e) + '). ' + (tutti ? '' : 'Prova "Cerca tra tutti" e scegli un nome che inizia con QHM.'));
+    avviso('Nessuna luce scelta (' + testoErrore(e) + '). ' + (tutti ? '' : 'Prova "Cerca tra tutti" e scegli un nome che inizia con QHM.'));
     return;
   } finally { clearTimeout(lento); }
   let luce = luci.find(l => l.id === device.id) || luci.find(l => !l.device && l.nome === device.name);
   if (luce && luce.stato === 'ok') { avviso(luce.nome + ' è già collegata'); return; }
   if (!luce) { luce = { nome: 'Luce', stato: 'no' }; luci.push(luce); }
   usa(luce, device);
+  luce.scelta = true;
+  luce.elenco = false;
   salvaLuci();
   avviso('Collego ' + luce.nome + '...');
   const errore = await collega(luce, 2);
-  if (errore) avviso('Non riesco a collegare ' + luce.nome + ': ' + (errore.message || errore) + '. Chiudi Happy Lighting e riprova.');
+  if (errore) avviso('Non riesco a collegare ' + luce.nome + ': ' + testoErrore(errore) + '. Chiudi Happy Lighting e riprova.');
   else { avviso(''); await leggiIniziale(luce); }
+  return !errore;
 };
 $('aggiungi').addEventListener('click', () => scegli('QHM', false));
 $('tutti').addEventListener('click', () => scegli('', true));
 
 const ricollega = async luce => {
-  if (!luce.device) return scegli(luce.nome, false);
+  if (!luce.scelta || luce.elenco) return scegli(luce.nome, false);
   const errore = await collega(luce, 2);
-  if (errore) avviso(luce.nome + ' non risponde. Controlla che sia alimentata e che Happy Lighting sia chiusa.');
+  if (errore) avviso(luce.nome + ' non risponde. Controlla che sia alimentata e che Happy Lighting sia chiusa, poi tocca di nuovo Ricollega.');
   else { avviso(''); await leggiIniziale(luce); }
+  return !errore;
 };
 
+$('tutte').addEventListener('click', async () => {
+  for (const l of luci.filter(l => l.stato === 'no')) if (!await ricollega(l)) break;
+});
+
 // all'apertura: rimette in lista le luci ricordate e, se il browser le ritrova, le collega da solo
+const AIUTO = 'Tocca "Ricollega" e scegli la luce. Se nell\'elenco c\'è un\'opzione per consentire connessioni future in background, attivala: la prossima volta potrebbe ricollegarsi da sola.';
 const ripristina = async () => {
   const salvate = leggiLuci();
   for (const v of salvate) luci.push({ id: v.id, nome: v.nome || 'Luce', device: null, stato: 'no' });
@@ -310,11 +349,11 @@ const ripristina = async () => {
   for (let i = 0; i < 15 && !navigator.bluetooth; i++) await new Promise(r => setTimeout(r, 200));
   diag();
   if (!sapeRitrovare()) {
-    if (salvate.length) avviso('Tocca "Ricollega" accanto a ogni luce.');
+    if (salvate.length) avviso(AIUTO);
     return;
   }
   let note = [];
-  try { note = await navigator.bluetooth.getDevices(); } catch (e) { registro('getDevices: ' + e.message); }
+  try { note = await navigator.bluetooth.getDevices(); } catch (e) { registro('getDevices: ' + testoErrore(e)); }
   if (!salvate.length) for (const d of note) if ((d.name || '').startsWith('QHM')) luci.push({ id: d.id, nome: d.name, device: null, stato: 'no' });
   for (const l of luci) {
     const d = note.find(d => d.id === l.id) || note.find(d => d.name === l.nome);
@@ -322,13 +361,17 @@ const ripristina = async () => {
   }
   salvaLuci();
   disegnaLista();
-  await Promise.all(luci.filter(l => l.device && l.stato === 'no').map(async l => { if (!await collega(l, 3)) await leggiIniziale(l); }));
-  if (luci.some(l => l.stato === 'no')) avviso('Alcune luci non si sono ricollegate: tocca "Ricollega".');
+  await Promise.all(luci.filter(l => l.device && l.stato === 'no').map(async l => {
+    let errore = await collega(l, 1);
+    if (errore && l.stato === 'no' && await senti(l.device, 6000) && l.stato === 'no') errore = await collega(l, 1);
+    if (!errore) await leggiIniziale(l);
+  }));
+  if ($('avviso').hidden && luci.some(l => l.stato === 'no')) avviso(AIUTO);
 };
 
 // tornando sulla pagina, ricollega le luci perse nel frattempo
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) for (const l of luci) if (l.device && l.stato === 'no') collega(l, 2);
+  if (!document.hidden) for (const l of luci) if (l.scelta && l.stato === 'no') collega(l, 2);
 });
 
 const imposta = async voglioAccese => {
@@ -344,7 +387,7 @@ const imposta = async voglioAccese => {
         const s = await chiediStato(l);
         if (s === null || s === voglioAccese) return;
         registro(l.nome + ' non ha eseguito, riprovo');
-      } catch (e) { registro('Errore su ' + l.nome + ': ' + e.message); }
+      } catch (e) { registro('Errore su ' + l.nome + ': ' + testoErrore(e)); }
     }
   }));
   registro(voglioAccese ? 'ROSSO' : 'SPENTO');
@@ -356,6 +399,18 @@ const disegnaLampada = () => {
 };
 
 $('lampada').addEventListener('click', () => imposta(!accese));
+
+// ---- schermo sempre acceso durante l'ascolto
+let blocco = null;
+const schermoAcceso = async si => {
+  const bt = navigator.bluetooth;
+  try { if (bt && bt.setScreenDimEnabled) await bt.setScreenDimEnabled(!si); } catch (e) {}
+  try {
+    if (blocco) { await blocco.release(); blocco = null; }
+    if (si && navigator.wakeLock) blocco = await navigator.wakeLock.request('screen');
+  } catch (e) {}
+};
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ascolto) schermoAcceso(true); });
 
 // ---- microfono e riconoscimento del battito
 let ascolto = null;
@@ -384,7 +439,7 @@ $('ascolta').addEventListener('click', async () => {
     ascolto = null;
     $('ascolta').textContent = 'Avvia ascolto';
     $('livello').style.width = '0';
-    if (window.blocco) { window.blocco.release().catch(() => {}); window.blocco = null; }
+    schermoAcceso(false);
     diag();
     return;
   }
@@ -411,7 +466,7 @@ $('ascolta').addEventListener('click', async () => {
     ascolto = { stream, ctx, timer };
     $('ascolta').textContent = 'Ferma ascolto';
     registro('in ascolto');
-    try { window.blocco = await navigator.wakeLock.request('screen'); } catch (e) { /* schermo sempre acceso non disponibile */ }
+    schermoAcceso(true);
   } catch (e) {
     registro('Microfono negato o non disponibile: ' + e.message);
   }
