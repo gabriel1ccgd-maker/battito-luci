@@ -40,6 +40,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
 .seg{display:inline-flex;border-radius:12px;box-shadow:inset 0 0 0 1.5px var(--line);overflow:hidden}
 .seg button{background:transparent;color:var(--ink);border-radius:0;min-width:64px}
 .seg button[aria-pressed=true]{background:var(--red);color:#fff}
+#avviso{background:#3a2a12;color:#ffd9a0;border-radius:10px;padding:10px 12px;font-size:15px;overflow-wrap:anywhere}
 #diag{display:grid;gap:4px;font-size:14px}
 #diag b{font-weight:600}
 #registro{font:13px/1.4 ui-monospace,Menlo,monospace;color:var(--muted);max-height:9em;overflow:auto;white-space:pre-wrap;margin:0}
@@ -59,7 +60,9 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     <h2>1. Luci</h2>
     <p class="muted">Prima chiudi l'app Happy Lighting e il programma sul PC: ogni luce accetta una sola connessione.</p>
     <ul id="lista"></ul>
-    <div class="riga"><button id="aggiungi" type="button">Aggiungi luce</button></div>
+    <div class="riga"><button id="aggiungi" type="button">Aggiungi luce</button>
+      <button id="tutti" class="sec" type="button">Cerca tra tutti</button></div>
+    <p id="avviso" role="status" hidden></p>
   </section>
 
   <section>
@@ -86,7 +89,10 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
 
 <script>
 {
-const SVC_W = 0xffd5, CHR_W = 0xffd9, SVC_N = 0xffd0, CHR_N = 0xffd4;
+const VERSIONE = 2;
+// UUID completi come testo: Bluefy puo' non accettare la forma numerica 0xffd5
+const uuid = x => '0000' + x + '-0000-1000-8000-00805f9b34fb';
+const SVC_W = uuid('ffd5'), CHR_W = uuid('ffd9'), SVC_N = uuid('ffd0'), CHR_N = uuid('ffd4');
 const CMD_ON = [0xCC, 0x23, 0x33], CMD_OFF = [0xCC, 0x24, 0x33];
 const CMD_ROSSO = [0x56, 0xFF, 0x00, 0x00, 0x00, 0xF0, 0xAA];
 const CMD_STATO = [0xEF, 0x01, 0x77];
@@ -101,6 +107,10 @@ const registro = msg => {
   const r = $('registro');
   r.textContent = new Date().toLocaleTimeString('it-IT') + '  ' + msg + '\n' + r.textContent.slice(0, 2000);
 };
+
+const avviso = msg => { $('avviso').hidden = !msg; $('avviso').textContent = msg || ''; if (msg) registro(msg); };
+addEventListener('error', e => avviso('Errore nella pagina: ' + e.message));
+addEventListener('unhandledrejection', e => avviso('Errore: ' + (e.reason && e.reason.message || e.reason)));
 
 // ---- impostazioni ricordate su questo telefono
 const salva = () => { try { localStorage.setItem('battito-luci', JSON.stringify({ sens: $('sens').value, n: battitiNecessari })); } catch (e) {} };
@@ -118,13 +128,14 @@ const diag = () => {
   $('diag').innerHTML =
     riga('Bluetooth', bt, bt ? 'disponibile' : 'non disponibile in questo browser (su iPhone usa l\'app Bluefy)') +
     riga('Microfono', mic, mic ? (ascolto ? 'in ascolto' : 'disponibile') : 'non disponibile in questo browser') +
-    riga('Pagina sicura (https)', window.isSecureContext, window.isSecureContext ? 'sì' : 'no: Bluetooth e microfono richiedono https');
+    riga('Pagina sicura (https)', window.isSecureContext, window.isSecureContext ? 'sì' : 'no: Bluetooth e microfono richiedono https') +
+    `<div class="muted">Versione ${VERSIONE}</div>`;
 };
 
 // ---- Bluetooth
 const scrivi = (luce, byte) => {
   // una scrittura alla volta per luce: il Bluetooth non ne accetta due insieme
-  luce.coda = (luce.coda || Promise.resolve()).then(async () => {
+  luce.coda = (luce.coda || Promise.resolve()).catch(() => {}).then(async () => {
     const dati = new Uint8Array(byte);
     if (luce.chr.writeValueWithResponse) await luce.chr.writeValueWithResponse(dati);
     else await luce.chr.writeValue(dati);
@@ -181,27 +192,43 @@ const disegnaLista = () => {
   $('aggiungi').textContent = luci.length ? 'Aggiungi un\'altra luce' : 'Aggiungi luce';
 };
 
-$('aggiungi').addEventListener('click', async () => {
-  if (!navigator.bluetooth) { registro('Bluetooth non disponibile: apri la pagina nell\'app Bluefy'); return; }
+const aggiungi = async tutti => {
+  diag();
+  if (!navigator.bluetooth || !navigator.bluetooth.requestDevice) {
+    avviso('Questo browser non ha il Bluetooth. Apri il link dentro l\'app Bluefy, non in Safari o Chrome.');
+    return;
+  }
+  avviso('Cerco le luci...');
+  const lento = setTimeout(() => avviso('L\'elenco non si apre? Controlla in Impostazioni > App > Bluefy che Bluetooth sia attivo, poi tocca "Cerca tra tutti".'), 8000);
   let device;
   try {
-    device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'QHM' }, { namePrefix: 'Triones' }, { namePrefix: 'LEDBlue' }, { namePrefix: 'Dream' }],
-      optionalServices: [SVC_W, SVC_N]
-    });
-  } catch (e) { registro('Nessuna luce scelta (' + e.message + ')'); return; }
-  if (luci.some(l => l.device.id === device.id)) { registro(device.name + ' è già collegata'); return; }
-  const luce = { device, stato: 'no' };
-  luci.push(luce);
+    device = await navigator.bluetooth.requestDevice(tutti
+      ? { acceptAllDevices: true, optionalServices: [SVC_W, SVC_N] }
+      : { filters: [{ namePrefix: 'QHM' }], optionalServices: [SVC_W, SVC_N] });
+  } catch (e) {
+    avviso('Nessuna luce scelta (' + (e && e.message || e) + '). ' + (tutti ? '' : 'Prova "Cerca tra tutti" e scegli un nome che inizia con QHM.'));
+    return;
+  } finally { clearTimeout(lento); }
+  const nome = device.name || 'Luce';
+  let luce = luci.find(l => l.device.id === device.id);
+  if (luce && luce.stato === 'ok') { avviso(nome + ' è già collegata'); return; }
+  if (!luce) {
+    luce = { device, stato: 'no' };
+    luci.push(luce);
+    device.addEventListener('gattserverdisconnected', () => { if (luce.stato === 'ok') riconnetti(luce); });
+  }
   disegnaLista();
-  device.addEventListener('gattserverdisconnected', () => riconnetti(luce));
+  avviso('Collego ' + nome + '...');
   try {
     await collega(luce);
-    registro(device.name + ' collegata');
+    avviso('');
+    registro(nome + ' collegata');
     const s = await chiediStato(luce);
     if (s !== null && luci.length === 1) { accese = s; disegnaLampada(); }
-  } catch (e) { registro('Errore collegando ' + device.name + ': ' + e.message); }
-});
+  } catch (e) { avviso('Non riesco a collegare ' + nome + ': ' + (e && e.message || e) + '. Chiudi Happy Lighting e riprova.'); }
+};
+$('aggiungi').addEventListener('click', () => aggiungi(false));
+$('tutti').addEventListener('click', () => aggiungi(true));
 
 const imposta = async voglioAccese => {
   accese = voglioAccese;
